@@ -1,5 +1,5 @@
 const express = require("express");
-const { getPool, withTransaction } = require("../config/db");
+const { getPool, sendDatabaseNotConfigured, withTransaction } = require("../config/db");
 const { requireAdmin, requireCustomerOrAdmin } = require("../middleware/auth");
 
 const router = express.Router();
@@ -37,6 +37,7 @@ router.post("/", async (req, res) => {
             message: "Customer registered successfully"
         });
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Could not register customer:", error);
         return res.status(500).json({ success: false, message: "Could not register customer" });
     }
@@ -52,6 +53,7 @@ router.get("/", requireAdmin, async (req, res) => {
         `);
         return res.json({ success: true, customers: result.rows });
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Could not load customers:", error);
         return res.status(500).json({ success: false, message: "Could not load customers" });
     }
@@ -78,6 +80,7 @@ router.get("/:id", requireCustomerOrAdmin, async (req, res) => {
         }
         return res.json({ success: true, customer: result.rows[0] });
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Could not load customer:", error);
         return res.status(500).json({ success: false, message: "Could not load customer" });
     }
@@ -108,6 +111,7 @@ router.put("/:id", requireAdmin, async (req, res) => {
         }
         return res.json({ success: true, message: "Customer updated successfully" });
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Could not update customer:", error);
         return res.status(500).json({ success: false, message: "Could not update customer" });
     }
@@ -141,6 +145,7 @@ router.delete("/:id", requireAdmin, async (req, res) => {
         }
         return res.json({ success: true, message: "Customer deleted successfully" });
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Could not delete customer:", error);
         if (error.code === "23503") {
             return res.status(409).json({

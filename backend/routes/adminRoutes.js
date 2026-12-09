@@ -1,5 +1,5 @@
 const express = require("express");
-const { getPool } = require("../config/db");
+const { getPool, sendDatabaseNotConfigured } = require("../config/db");
 const { requireAdmin } = require("../middleware/auth");
 
 const router = express.Router();
@@ -21,6 +21,7 @@ router.get("/dashboard", async (req, res) => {
 
         return res.json({ success: true, dashboard: result.rows[0] });
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Could not load admin dashboard:", error);
         return res.status(500).json({ success: false, message: "Could not load dashboard data" });
     }
@@ -36,6 +37,7 @@ router.get("/messages", async (req, res) => {
         `);
         return res.json({ success: true, messages: result.rows });
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Could not load contact messages:", error);
         return res.status(500).json({
             success: false,

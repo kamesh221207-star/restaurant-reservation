@@ -1,11 +1,15 @@
 const { Pool } = require("pg");
 const { parse } = require("pg-connection-string");
 
+const DATABASE_NOT_CONFIGURED = "DATABASE_NOT_CONFIGURED";
+const DATABASE_NOT_CONFIGURED_MESSAGE = "Database is not configured.";
 let pool;
 
 function getPool() {
     if (!process.env.DATABASE_URL) {
-        throw new Error("DATABASE_URL must be configured");
+        const error = new Error(DATABASE_NOT_CONFIGURED_MESSAGE);
+        error.code = DATABASE_NOT_CONFIGURED;
+        throw error;
     }
 
     if (!pool) {
@@ -29,6 +33,18 @@ function getPool() {
     }
 
     return pool;
+}
+
+function sendDatabaseNotConfigured(res, error) {
+    if (error.code !== DATABASE_NOT_CONFIGURED) {
+        return false;
+    }
+
+    res.status(503).json({
+        success: false,
+        message: DATABASE_NOT_CONFIGURED_MESSAGE
+    });
+    return true;
 }
 
 async function withTransaction(callback, transactionPool = getPool()) {
@@ -64,4 +80,4 @@ async function closePool() {
     }
 }
 
-module.exports = { closePool, getPool, withTransaction };
+module.exports = { closePool, getPool, sendDatabaseNotConfigured, withTransaction };

@@ -1,5 +1,5 @@
 const express = require("express");
-const { getPool } = require("../config/db");
+const { getPool, sendDatabaseNotConfigured } = require("../config/db");
 const { requireAdmin } = require("../middleware/auth");
 
 const router = express.Router();
@@ -19,6 +19,7 @@ router.get("/", requireAdmin, async (req, res) => {
         `);
         return res.json({ success: true, tables: result.rows });
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Could not load tables:", error);
         return res.status(500).json({ success: false, message: "Could not load tables" });
     }
@@ -35,6 +36,7 @@ router.get("/available", async (req, res) => {
         `);
         return res.json({ success: true, tables: result.rows });
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Could not load available tables:", error);
         return res.status(500).json({ success: false, message: "Could not load available tables" });
     }
@@ -51,6 +53,7 @@ router.get("/unavailable", requireAdmin, async (req, res) => {
         `);
         return res.json({ success: true, tables: result.rows });
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Could not load unavailable tables:", error);
         return res.status(500).json({ success: false, message: "Could not load unavailable tables" });
     }
@@ -78,6 +81,7 @@ router.put("/:id/status", requireAdmin, async (req, res) => {
         }
         return res.json({ success: true, message: "Table status updated successfully" });
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Could not update table status:", error);
         return res.status(500).json({ success: false, message: "Could not update table status" });
     }
@@ -107,6 +111,7 @@ router.post("/", requireAdmin, async (req, res) => {
             table_id: result.rows[0].table_id
         });
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Could not add table:", error);
         return res.status(500).json({ success: false, message: "Could not add table" });
     }

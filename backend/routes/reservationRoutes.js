@@ -1,5 +1,5 @@
 const express = require("express");
-const { getPool, withTransaction } = require("../config/db");
+const { getPool, sendDatabaseNotConfigured, withTransaction } = require("../config/db");
 const { requireAdmin, requireCustomer, requireCustomerOrAdmin } = require("../middleware/auth");
 const { isPositiveInteger, parseBookingDateTime, validateBooking } = require("../utils/bookingValidation");
 
@@ -58,6 +58,7 @@ router.get("/availability", async (req, res) => {
         );
         return res.json({ success: true, tables: result.rows });
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Could not check table availability:", error);
         return res.status(500).json({ success: false, message: "Could not check table availability" });
     }
@@ -138,6 +139,7 @@ router.post("/", requireCustomer, async (req, res) => {
             reservation_id: outcome.reservationId
         });
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Could not create reservation:", error);
         return res.status(500).json({ success: false, message: "Could not create reservation" });
     }
@@ -165,6 +167,7 @@ router.get("/customer/:customerId", requireCustomerOrAdmin, async (req, res) => 
             `, [customerId]);
         return res.json({ success: true, reservations: result.rows });
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Could not load reservation history:", error);
         return res.status(500).json({ success: false, message: "Could not load reservation history" });
     }
@@ -184,6 +187,7 @@ router.get("/", requireAdmin, async (req, res) => {
         `);
         return res.json({ success: true, reservations: result.rows });
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Could not load reservations:", error);
         return res.status(500).json({ success: false, message: "Could not load reservations" });
     }
@@ -282,6 +286,7 @@ router.put("/:id", requireAdmin, async (req, res) => {
         }
         return res.json({ success: true, message: "Reservation updated successfully" });
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Could not update reservation:", error);
         return res.status(500).json({ success: false, message: "Could not update reservation" });
     }
@@ -307,6 +312,7 @@ router.get("/:id", requireAdmin, async (req, res) => {
         }
         return res.json({ success: true, reservation: result.rows[0] });
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Could not load reservation:", error);
         return res.status(500).json({ success: false, message: "Could not load reservation" });
     }
@@ -337,6 +343,7 @@ router.put("/:id/cancel", requireCustomerOrAdmin, async (req, res) => {
         }
         return res.json({ success: true, message: "Reservation cancelled successfully" });
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Could not cancel reservation:", error);
         return res.status(500).json({ success: false, message: "Could not cancel reservation" });
     }

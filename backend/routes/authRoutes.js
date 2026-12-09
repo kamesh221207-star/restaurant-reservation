@@ -1,7 +1,7 @@
 const express = require("express");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
-const { getPool } = require("../config/db");
+const { getPool, sendDatabaseNotConfigured } = require("../config/db");
 const { requireCustomer } = require("../middleware/auth");
 
 const router = express.Router();
@@ -64,6 +64,7 @@ router.post("/register", async (req, res) => {
             customer: customerRecord
         });
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Customer registration failed:", error);
         return res.status(error.statusCode || 500).json({
             success: false,
@@ -118,6 +119,7 @@ router.post("/login", async (req, res) => {
             }
         });
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Customer sign-in failed:", error);
         return res.status(500).json({
             success: false,
@@ -140,6 +142,7 @@ router.get("/me", requireCustomer, async (req, res) => {
         }
         return res.json({ success: true, customer: result.rows[0] });
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Could not load signed-in customer:", error);
         return res.status(500).json({ success: false, message: "Could not load your account" });
     }

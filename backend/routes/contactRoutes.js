@@ -1,5 +1,5 @@
 const express = require("express");
-const { getPool } = require("../config/db");
+const { getPool, sendDatabaseNotConfigured } = require("../config/db");
 
 const router = express.Router();
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -26,6 +26,7 @@ router.post("/", async (req, res) => {
             message: "Thanks for getting in touch. Your message has been received."
         });
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Could not save contact message:", error);
         return res.status(500).json({
             success: false,

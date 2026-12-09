@@ -4,7 +4,7 @@ require("dotenv").config({
 
 const express = require("express");
 const cors = require("cors");
-const { getPool } = require("./config/db");
+const { getPool, sendDatabaseNotConfigured } = require("./config/db");
 const customerRoutes = require("./routes/customerRoutes");
 const tableRoutes = require("./routes/tableRoutes");
 const reservationRoutes = require("./routes/reservationRoutes");
@@ -79,6 +79,7 @@ app.get("/api/db-test", async (req, res) => {
         });
 
     } catch (error) {
+        if (sendDatabaseNotConfigured(res, error)) return;
         console.error("Database Error:", error);
 
         res.status(500).json({

@@ -5,7 +5,7 @@ A React and Express restaurant reservation app backed by Supabase PostgreSQL. Th
 ## Requirements
 
 - Node.js 22+ and npm
-- A Supabase project and its PostgreSQL connection string
+- A Supabase project and PostgreSQL connection string (optional; database-backed APIs require it)
 
 ## Project structure
 
@@ -45,11 +45,11 @@ Open two PowerShell terminals in the project folder.
 
 ```powershell
 cd C:\Users\kames\restaurant-reservation\backend
-Copy-Item .env.example .env
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 npm install
 ```
 
-Edit `backend\.env` and set `DATABASE_URL` from your Supabase project's database connection settings. Keep `PGSSL_REJECT_UNAUTHORIZED=true` unless your provider explicitly instructs otherwise. Replace `JWT_SECRET` and `ADMIN_API_KEY` with different, private random values. For example, generate a random value with:
+The backend can start without a database. Leave `DATABASE_URL` empty or unset for a database-free deployment; `/api/health` remains available, while database-backed endpoints return HTTP 503 with `Database is not configured.` Set `DATABASE_URL` from your Supabase project's database connection settings to enable those endpoints. Keep `PGSSL_REJECT_UNAUTHORIZED=true` unless your provider explicitly instructs otherwise. Replace `JWT_SECRET` and `ADMIN_API_KEY` with different, private random values. For example, generate a random value with:
 
 ```powershell
 node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"
@@ -134,7 +134,7 @@ The tests do not reset or seed the Supabase database. They use a test database s
 
 ## Notes
 
-- `DATABASE_URL`, `JWT_SECRET`, and `ADMIN_API_KEY` must be configured privately in `backend\.env`; the example file contains placeholders only.
+- `DATABASE_URL` is optional when running the API without database-backed features. Configure `JWT_SECRET` and `ADMIN_API_KEY` privately in `backend\.env`; the example file contains no real secrets.
 - PostgreSQL SSL certificate verification is enabled by default.
 - The restaurant address, phone, and email on the website are demonstration placeholders. Replace them with your restaurant's details before presenting.
 - Reservation duration is one hour. The availability check is advisory; the transactional reservation endpoint repeats the conflict check to prevent double bookings.
