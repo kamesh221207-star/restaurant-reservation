@@ -1,27 +1,67 @@
-const sql = require("mssql/msnodesqlv8");
+const { Pool } = require("pg");
+const { parse } = require("pg-connection-string");
 
-const config = {
-    server: process.env.DB_SERVER || "localhost\\SQLEXPRESS",
-    database: process.env.DB_NAME || "RestaurantReservationDB",
-    driver: process.env.DB_DRIVER || "ODBC Driver 18 for SQL Server",
-    options: {
-        trustedConnection: true,
-        trustServerCertificate: process.env.DB_TRUST_SERVER_CERTIFICATE !== "false",
-        encrypt: process.env.DB_ENCRYPT === "true"
-    }
-};
-
-let poolPromise;
+let pool;
 
 function getPool() {
-    if (!poolPromise) {
-        poolPromise = sql.connect(config).catch(error => {
-            poolPromise = null;
-            throw error;
+    if (!process.env.DATABASE_URL) {
+        throw new Error("DATABASE_URL must be configured");
+    }
+
+    if (!pool) {
+        const connectionConfig = parse(process.env.DATABASE_URL);
+        const parsedSSL = connectionConfig.ssl && typeof connectionConfig.ssl === "object"
+            ? connectionConfig.ssl
+            : {};
+        pool = new Pool({
+            ...connectionConfig,
+            ssl: {
+                ...parsedSSL,
+                rejectUnauthorized: process.env.PGSSL_REJECT_UNAUTHORIZED !== "false"
+            },
+            max: 10,
+            connectionTimeoutMillis: 10000,
+            idleTimeoutMillis: 30000
+        });
+        pool.on("error", error => {
+            console.error("Unexpected PostgreSQL pool error:", error.message);
         });
     }
 
-    return poolPromise;
+    return pool;
 }
 
-module.exports = { sql, getPool };
+async function withTransaction(callback, transactionPool = getPool()) {
+    const client = await transactionPool.connect();
+    let transactionStarted = false;
+
+    try {
+        await client.query("BEGIN");
+        transactionStarted = true;
+        const result = await callback(client);
+        await client.query("COMMIT");
+        transactionStarted = false;
+        return result;
+    } catch (error) {
+        if (transactionStarted) {
+            try {
+                await client.query("ROLLBACK");
+            } catch (rollbackError) {
+                console.error("Could not roll back PostgreSQL transaction:", rollbackError.message);
+            }
+        }
+        throw error;
+    } finally {
+        client.release();
+    }
+}
+
+async function closePool() {
+    if (pool) {
+        const currentPool = pool;
+        pool = null;
+        await currentPool.end();
+    }
+}
+
+module.exports = { closePool, getPool, withTransaction };

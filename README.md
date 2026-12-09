@@ -1,14 +1,11 @@
 # Saffron & Stone Restaurant Reservations
 
-A React and Express restaurant reservation app backed by Microsoft SQL Server Express. The backend keeps the existing `Customers`, `RestaurantTables`, and `Reservations` tables and their records. The setup script only creates missing tables; it does not delete or reset data.
+A React and Express restaurant reservation app backed by Supabase PostgreSQL. The backend uses the existing `Customers`, `RestaurantTables`, `Reservations`, `CustomerAccounts`, and `ContactMessages` schema.
 
 ## Requirements
 
-- Windows with Node.js 22+ and npm
-- SQL Server Express instance `localhost\SQLEXPRESS`
-- Database `RestaurantReservationDB`
-- Microsoft ODBC Driver 18 for SQL Server
-- Windows Authentication permission for the Windows user running Node
+- Node.js 22+ and npm
+- A Supabase project and its PostgreSQL connection string
 
 ## Project structure
 
@@ -19,6 +16,7 @@ restaurant-reservation/
 │   ├── database/setup.sql
 │   ├── middleware/auth.js
 │   ├── routes/
+│   ├── tests/routes.test.js
 │   ├── test/bookingValidation.test.js
 │   ├── utils/bookingValidation.js
 │   ├── .env.example
@@ -33,11 +31,11 @@ restaurant-reservation/
 
 ## Database setup
 
-1. In SQL Server Management Studio, connect to `localhost\SQLEXPRESS` using Windows Authentication.
-2. Select **File → Open → File**, open `backend/database/setup.sql`, and execute it.
-3. The script creates the existing application tables only if they are missing, adds `Customers.password_hash` if needed, and creates `ContactMessages` if needed. It does not drop or truncate tables or customer rows.
+1. Open your Supabase project and go to **SQL Editor**.
+2. Run the contents of `backend/database/supabase-migration.sql`.
+3. If migrating existing records, import the CSV exports from `backend/database/supabase-export/` with their original IDs. Import `Customers` and `RestaurantTables` before `CustomerAccounts` and `Reservations`, then run the identity-sequence statements documented at the end of the migration SQL.
 
-Customer passwords are bcrypt hashes in the nullable `Customers.password_hash` column. Existing customer data is preserved. If the earlier `CustomerAccounts` table exists, the setup script copies its hashes into `Customers.password_hash` without deleting the old rows or table. Customers with no password must register with a new email address; existing emails cannot be claimed without an identity-verification process.
+The PostgreSQL migration creates schema only; it does not copy data from SQL Server. Keep the original SQL Server database until the imported Supabase data has been checked. The legacy SQL Server `backend/database/setup.sql` is not used by the PostgreSQL backend.
 
 ## Configure and run
 
@@ -51,7 +49,7 @@ Copy-Item .env.example .env
 npm install
 ```
 
-Edit `backend\.env` and replace both `JWT_SECRET` and `ADMIN_API_KEY` with different, private random values. For example, generate a random value with:
+Edit `backend\.env` and set `DATABASE_URL` from your Supabase project's database connection settings. Keep `PGSSL_REJECT_UNAUTHORIZED=true` unless your provider explicitly instructs otherwise. Replace `JWT_SECRET` and `ADMIN_API_KEY` with different, private random values. For example, generate a random value with:
 
 ```powershell
 node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"
@@ -63,7 +61,7 @@ Keep `.env` private; it is ignored by git. Then start the API:
 npm start
 ```
 
-The backend listens at **http://localhost:5000**. Its health check is **http://localhost:5000/api/health**.
+The backend listens at **http://localhost:5000**. Its health check is **http://localhost:5000/api/health**. The database check is **http://localhost:5000/api/db-test**.
 
 ### Frontend terminal
 
@@ -114,11 +112,11 @@ All endpoints are under `http://localhost:5000/api`. Successful JSON responses i
 | GET | `/admin/messages` | Admin key | Contact form messages |
 | POST | `/contact` | Public | Submit a contact message |
 
-Send customer credentials as `Authorization: Bearer <token>` and staff credentials as `x-admin-key: <ADMIN_API_KEY>`. Reservation creation checks customer and table existence, current table status and capacity, future date/time, and interval conflicts inside a serializable SQL transaction. Cancelled reservations do not block a slot.
+Send customer credentials as `Authorization: Bearer <token>` and staff credentials as `x-admin-key: <ADMIN_API_KEY>`. Reservation creation checks customer and table existence, current table status and capacity, future date/time, and interval conflicts inside a transaction that locks the selected table row. Cancelled reservations do not block a slot.
 
 ## Tests
 
-Run focused backend booking validation tests:
+Run backend validation and route tests:
 
 ```powershell
 cd C:\Users\kames\restaurant-reservation\backend
@@ -132,11 +130,11 @@ cd C:\Users\kames\restaurant-reservation\frontend
 npm run build
 ```
 
-The tests/build do not reset or seed the SQL database. To check the live database connection, start the backend and open `http://localhost:5000/api/db-test`.
+The tests do not reset or seed the Supabase database. They use a test database stub for route coverage. To check the live Supabase connection, configure `DATABASE_URL`, start the backend, and open `http://localhost:5000/api/db-test`.
 
 ## Notes
 
-- `JWT_SECRET` and `ADMIN_API_KEY` must be set in `backend\.env`; there are intentionally no default production credentials.
-- This project uses Windows Authentication for SQL Server; there is no SQL username or password in the app.
+- `DATABASE_URL`, `JWT_SECRET`, and `ADMIN_API_KEY` must be configured privately in `backend\.env`; the example file contains placeholders only.
+- PostgreSQL SSL certificate verification is enabled by default.
 - The restaurant address, phone, and email on the website are demonstration placeholders. Replace them with your restaurant's details before presenting.
 - Reservation duration is one hour. The availability check is advisory; the transactional reservation endpoint repeats the conflict check to prevent double bookings.

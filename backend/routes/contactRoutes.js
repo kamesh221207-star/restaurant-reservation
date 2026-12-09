@@ -1,5 +1,5 @@
 const express = require("express");
-const { getPool, sql } = require("../config/db");
+const { getPool } = require("../config/db");
 
 const router = express.Router();
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -17,14 +17,10 @@ router.post("/", async (req, res) => {
 
     try {
         const pool = await getPool();
-        await pool.request()
-            .input("name", sql.VarChar(100), name.trim())
-            .input("email", sql.VarChar(100), email.trim())
-            .input("message", sql.VarChar(2000), message.trim())
-            .query(`
-                INSERT INTO ContactMessages (name, email, message)
-                VALUES (@name, @email, @message)
-            `);
+        await pool.query(`
+            INSERT INTO contact_messages (name, email, message)
+            VALUES ($1, $2, $3)
+        `, [name.trim(), email.trim(), message.trim()]);
         return res.status(201).json({
             success: true,
             message: "Thanks for getting in touch. Your message has been received."

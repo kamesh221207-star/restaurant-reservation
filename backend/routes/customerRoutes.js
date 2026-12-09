@@ -1,5 +1,5 @@
 const express = require("express");
-const { getPool, sql } = require("../config/db");
+const { getPool, withTransaction } = require("../config/db");
 const { requireAdmin, requireCustomerOrAdmin } = require("../middleware/auth");
 
 const router = express.Router();
@@ -27,14 +27,10 @@ router.post("/", async (req, res) => {
 
     try {
         const pool = await getPool();
-        await pool.request()
-            .input("name", sql.VarChar(100), name.trim())
-            .input("email", sql.VarChar(100), email.trim())
-            .input("phone", sql.VarChar(15), phone.trim())
-            .query(`
-                INSERT INTO Customers (name, email, phone)
-                VALUES (@name, @email, @phone)
-            `);
+        await pool.query(`
+            INSERT INTO customers (name, email, phone)
+            VALUES ($1, $2, $3)
+        `, [name.trim(), email.trim(), phone.trim()]);
 
         return res.status(201).json({
             success: true,
@@ -49,12 +45,12 @@ router.post("/", async (req, res) => {
 router.get("/", requireAdmin, async (req, res) => {
     try {
         const pool = await getPool();
-        const result = await pool.request().query(`
+        const result = await pool.query(`
             SELECT customer_id, name, email, phone
-            FROM Customers
+            FROM customers
             ORDER BY name
         `);
-        return res.json({ success: true, customers: result.recordset });
+        return res.json({ success: true, customers: result.rows });
     } catch (error) {
         console.error("Could not load customers:", error);
         return res.status(500).json({ success: false, message: "Could not load customers" });
@@ -72,16 +68,15 @@ router.get("/:id", requireCustomerOrAdmin, async (req, res) => {
 
     try {
         const pool = await getPool();
-        const result = await pool.request()
-            .input("id", sql.Int, id)
-            .query(`
-                SELECT customer_id, name, email, phone
-                FROM Customers WHERE customer_id = @id
-            `);
-        if (!result.recordset.length) {
+        const result = await pool.query(`
+            SELECT customer_id, name, email, phone
+            FROM customers
+            WHERE customer_id = $1
+        `, [id]);
+        if (!result.rows.length) {
             return res.status(404).json({ success: false, message: "Customer not found" });
         }
-        return res.json({ success: true, customer: result.recordset[0] });
+        return res.json({ success: true, customer: result.rows[0] });
     } catch (error) {
         console.error("Could not load customer:", error);
         return res.status(500).json({ success: false, message: "Could not load customer" });
@@ -103,17 +98,12 @@ router.put("/:id", requireAdmin, async (req, res) => {
 
     try {
         const pool = await getPool();
-        const result = await pool.request()
-            .input("id", sql.Int, id)
-            .input("name", sql.VarChar(100), name.trim())
-            .input("email", sql.VarChar(100), email.trim())
-            .input("phone", sql.VarChar(15), phone.trim())
-            .query(`
-                UPDATE Customers
-                SET name = @name, email = @email, phone = @phone
-                WHERE customer_id = @id
-            `);
-        if (!result.rowsAffected[0]) {
+        const result = await pool.query(`
+            UPDATE customers
+            SET name = $1, email = $2, phone = $3
+            WHERE customer_id = $4
+        `, [name.trim(), email.trim(), phone.trim(), id]);
+        if (!result.rowCount) {
             return res.status(404).json({ success: false, message: "Customer not found" });
         }
         return res.json({ success: true, message: "Customer updated successfully" });
@@ -129,40 +119,30 @@ router.delete("/:id", requireAdmin, async (req, res) => {
         return res.status(400).json({ success: false, message: "Invalid customer ID" });
     }
 
-    let transaction;
     try {
         const pool = await getPool();
-        transaction = new sql.Transaction(pool);
-        await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
-        await new sql.Request(transaction)
-            .input("id", sql.Int, id)
-            .query(`
-                IF OBJECT_ID('dbo.CustomerAccounts', 'U') IS NOT NULL
-                    EXEC sys.sp_executesql
-                        N'DELETE FROM dbo.CustomerAccounts WHERE customer_id = @customerId',
-                        N'@customerId INT',
-                        @customerId = @id
-            `);
-
-        const result = await new sql.Request(transaction)
-            .input("id", sql.Int, id)
-            .query("DELETE FROM Customers WHERE customer_id = @id");
-        if (!result.rowsAffected[0]) {
-            await transaction.rollback();
+        const deleted = await withTransaction(async client => {
+            const existing = await client.query(
+                "SELECT customer_id FROM customers WHERE customer_id = $1 FOR UPDATE",
+                [id]
+            );
+            if (!existing.rowCount) {
+                return false;
+            }
+            await client.query("DELETE FROM customer_accounts WHERE customer_id = $1", [id]);
+            const result = await client.query(
+                "DELETE FROM customers WHERE customer_id = $1",
+                [id]
+            );
+            return result.rowCount > 0;
+        }, pool);
+        if (!deleted) {
             return res.status(404).json({ success: false, message: "Customer not found" });
         }
-        await transaction.commit();
         return res.json({ success: true, message: "Customer deleted successfully" });
     } catch (error) {
-        if (transaction && transaction._aborted !== true) {
-            try {
-                await transaction.rollback();
-            } catch (rollbackError) {
-                console.error("Could not roll back customer deletion:", rollbackError);
-            }
-        }
         console.error("Could not delete customer:", error);
-        if (error.number === 547) {
+        if (error.code === "23503") {
             return res.status(409).json({
                 success: false,
                 message: "This customer has reservation records and cannot be deleted"

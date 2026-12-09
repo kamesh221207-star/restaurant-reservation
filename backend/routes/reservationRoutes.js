@@ -1,5 +1,5 @@
 const express = require("express");
-const { getPool, sql } = require("../config/db");
+const { getPool, withTransaction } = require("../config/db");
 const { requireAdmin, requireCustomer, requireCustomerOrAdmin } = require("../middleware/auth");
 const { isPositiveInteger, parseBookingDateTime, validateBooking } = require("../utils/bookingValidation");
 
@@ -22,40 +22,27 @@ function parseAvailabilityQuery(query) {
     return { guests, startsAt };
 }
 
-function bindAvailability(request, date, time, guests) {
-    return request
-        .input("booking_date", sql.Date, date)
-        .input("booking_time", sql.Time, time)
-        .input("guests", sql.Int, guests);
-}
+const requestedStart = "($1::date + $2::time)";
+const reservationStart = "(r.booking_date + r.booking_time)";
 
-const requestedStart = `
-    DATEADD(SECOND, DATEDIFF(SECOND, CAST('00:00:00' AS TIME), @booking_time),
-        CAST(@booking_date AS DATETIME2))
-`;
-const reservationStart = `
-    DATEADD(SECOND, DATEDIFF(SECOND, CAST('00:00:00' AS TIME), r.booking_time),
-        CAST(r.booking_date AS DATETIME2))
-`;
-
-async function findAvailableTables(request, date, time, guests) {
-    return bindAvailability(request, date, time, guests).query(`
+async function findAvailableTables(executor, date, time, guests) {
+    return executor.query(`
         SELECT t.table_id, t.table_number, t.capacity, t.table_status
-        FROM RestaurantTables t
+        FROM restaurant_tables t
         WHERE t.table_status = 'Available'
-          AND t.capacity >= @guests
+          AND t.capacity >= $3
           AND NOT EXISTS (
               SELECT 1
-              FROM Reservations r
+              FROM reservations r
               WHERE r.table_id = t.table_id
                 AND r.booking_status = 'Confirmed'
-                AND r.booking_date >= DATEADD(DAY, -1, @booking_date)
-                AND r.booking_date <= DATEADD(DAY, 1, @booking_date)
-                AND ${reservationStart} < DATEADD(HOUR, 1, ${requestedStart})
-                AND DATEADD(HOUR, 1, ${reservationStart}) > ${requestedStart}
+                AND r.booking_date >= $1::date - 1
+                AND r.booking_date <= $1::date + 1
+                AND ${reservationStart} < ${requestedStart} + INTERVAL '1 hour'
+                AND ${reservationStart} + INTERVAL '1 hour' > ${requestedStart}
           )
         ORDER BY t.table_number
-    `);
+    `, [date, time, guests]);
 }
 
 router.get("/availability", async (req, res) => {
@@ -67,9 +54,9 @@ router.get("/availability", async (req, res) => {
     try {
         const pool = await getPool();
         const result = await findAvailableTables(
-            pool.request(), req.query.date, req.query.time, query.guests
+            pool, req.query.date, req.query.time, query.guests
         );
-        return res.json({ success: true, tables: result.recordset });
+        return res.json({ success: true, tables: result.rows });
     } catch (error) {
         console.error("Could not check table availability:", error);
         return res.status(500).json({ success: false, message: "Could not check table availability" });
@@ -89,92 +76,68 @@ router.post("/", requireCustomer, async (req, res) => {
         return res.status(403).json({ success: false, message: "You can only book for your own account" });
     }
 
-    let transaction;
     try {
         const pool = await getPool();
-        transaction = new sql.Transaction(pool);
-        await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
+        const outcome = await withTransaction(async client => {
+            const customer = await client.query(
+                "SELECT customer_id FROM customers WHERE customer_id = $1",
+                [customerId]
+            );
+            if (!customer.rowCount) {
+                return { status: 404, message: "Customer not found" };
+            }
 
-        const customer = await new sql.Request(transaction)
-            .input("customerId", sql.Int, customerId)
-            .query("SELECT customer_id FROM Customers WHERE customer_id = @customerId");
-
-        if (!customer.recordset.length) {
-            await transaction.rollback();
-            return res.status(404).json({ success: false, message: "Customer not found" });
-        }
-
-        const table = await new sql.Request(transaction)
-            .input("tableId", sql.Int, tableId)
-            .query(`
+            const table = await client.query(`
                 SELECT table_id, table_number, capacity, table_status
-                FROM RestaurantTables WITH (UPDLOCK, HOLDLOCK)
-                WHERE table_id = @tableId
-            `);
+                FROM restaurant_tables
+                WHERE table_id = $1
+                FOR UPDATE
+            `, [tableId]);
+            if (!table.rowCount) {
+                return { status: 404, message: "Table not found" };
+            }
 
-        if (!table.recordset.length) {
-            await transaction.rollback();
-            return res.status(404).json({ success: false, message: "Table not found" });
-        }
+            const selectedTable = table.rows[0];
+            if (selectedTable.table_status !== "Available") {
+                return { status: 409, message: "This table is unavailable" };
+            }
+            if (input.guests > selectedTable.capacity) {
+                return { status: 400, message: "Guest count exceeds table capacity" };
+            }
 
-        const selectedTable = table.recordset[0];
-        if (selectedTable.table_status !== "Available") {
-            await transaction.rollback();
-            return res.status(409).json({ success: false, message: "This table is unavailable" });
-        }
-
-        if (input.guests > selectedTable.capacity) {
-            await transaction.rollback();
-            return res.status(400).json({ success: false, message: "Guest count exceeds table capacity" });
-        }
-
-        const conflict = await new sql.Request(transaction)
-            .input("tableId", sql.Int, tableId)
-            .input("booking_date", sql.Date, input.booking_date)
-            .input("booking_time", sql.Time, input.booking_time)
-            .query(`
-                SELECT TOP 1 r.reservation_id
-                FROM Reservations r WITH (UPDLOCK, HOLDLOCK)
-                WHERE r.table_id = @tableId
+            const conflict = await client.query(`
+                SELECT r.reservation_id
+                FROM reservations r
+                WHERE r.table_id = $1
                   AND r.booking_status = 'Confirmed'
-                  AND r.booking_date >= DATEADD(DAY, -1, @booking_date)
-                  AND r.booking_date <= DATEADD(DAY, 1, @booking_date)
-                  AND ${reservationStart} < DATEADD(HOUR, 1, ${requestedStart})
-                  AND DATEADD(HOUR, 1, ${reservationStart}) > ${requestedStart}
-            `);
+                  AND r.booking_date >= $2::date - 1
+                  AND r.booking_date <= $2::date + 1
+                  AND ${reservationStart} < ($2::date + $3::time) + INTERVAL '1 hour'
+                  AND ${reservationStart} + INTERVAL '1 hour' > ($2::date + $3::time)
+                LIMIT 1
+            `, [tableId, input.booking_date, input.booking_time]);
+            if (conflict.rowCount) {
+                return { status: 409, message: "This table is already booked for that time" };
+            }
 
-        if (conflict.recordset.length) {
-            await transaction.rollback();
-            return res.status(409).json({ success: false, message: "This table is already booked for that time" });
-        }
-
-        const inserted = await new sql.Request(transaction)
-            .input("customerId", sql.Int, customerId)
-            .input("tableId", sql.Int, tableId)
-            .input("booking_date", sql.Date, input.booking_date)
-            .input("booking_time", sql.Time, input.booking_time)
-            .input("guests", sql.Int, input.guests)
-            .query(`
-                INSERT INTO Reservations
+            const inserted = await client.query(`
+                INSERT INTO reservations
                     (customer_id, table_id, booking_date, booking_time, guests, booking_status)
-                OUTPUT INSERTED.reservation_id
-                VALUES (@customerId, @tableId, @booking_date, @booking_time, @guests, 'Confirmed')
-            `);
+                VALUES ($1, $2, $3, $4, $5, 'Confirmed')
+                RETURNING reservation_id
+            `, [customerId, tableId, input.booking_date, input.booking_time, input.guests]);
+            return { reservationId: inserted.rows[0].reservation_id };
+        }, pool);
 
-        await transaction.commit();
+        if (outcome.status) {
+            return res.status(outcome.status).json({ success: false, message: outcome.message });
+        }
         return res.status(201).json({
             success: true,
             message: "Table reserved successfully",
-            reservation_id: inserted.recordset[0].reservation_id
+            reservation_id: outcome.reservationId
         });
     } catch (error) {
-        if (transaction && transaction._aborted !== true) {
-            try {
-                await transaction.rollback();
-            } catch (rollbackError) {
-                console.error("Could not roll back reservation transaction:", rollbackError);
-            }
-        }
         console.error("Could not create reservation:", error);
         return res.status(500).json({ success: false, message: "Could not create reservation" });
     }
@@ -191,18 +154,16 @@ router.get("/customer/:customerId", requireCustomerOrAdmin, async (req, res) => 
 
     try {
         const pool = await getPool();
-        const result = await pool.request()
-            .input("customerId", sql.Int, customerId)
-            .query(`
+        const result = await pool.query(`
                 SELECT r.reservation_id, r.customer_id, r.table_id, c.name AS customer_name,
                     t.table_number, r.booking_date, r.booking_time, r.guests, r.booking_status
-                FROM Reservations r
-                INNER JOIN Customers c ON c.customer_id = r.customer_id
-                INNER JOIN RestaurantTables t ON t.table_id = r.table_id
-                WHERE r.customer_id = @customerId
+                FROM reservations r
+                INNER JOIN customers c ON c.customer_id = r.customer_id
+                INNER JOIN restaurant_tables t ON t.table_id = r.table_id
+                WHERE r.customer_id = $1
                 ORDER BY r.booking_date DESC, r.booking_time DESC
-            `);
-        return res.json({ success: true, reservations: result.recordset });
+            `, [customerId]);
+        return res.json({ success: true, reservations: result.rows });
     } catch (error) {
         console.error("Could not load reservation history:", error);
         return res.status(500).json({ success: false, message: "Could not load reservation history" });
@@ -212,16 +173,16 @@ router.get("/customer/:customerId", requireCustomerOrAdmin, async (req, res) => 
 router.get("/", requireAdmin, async (req, res) => {
     try {
         const pool = await getPool();
-        const result = await pool.request().query(`
+        const result = await pool.query(`
             SELECT r.reservation_id, r.customer_id, r.table_id, c.name AS customer_name,
                 c.email AS customer_email, t.table_number, r.booking_date, r.booking_time,
                 r.guests, r.booking_status
-            FROM Reservations r
-            INNER JOIN Customers c ON c.customer_id = r.customer_id
-            INNER JOIN RestaurantTables t ON t.table_id = r.table_id
+            FROM reservations r
+            INNER JOIN customers c ON c.customer_id = r.customer_id
+            INNER JOIN restaurant_tables t ON t.table_id = r.table_id
             ORDER BY r.booking_date DESC, r.booking_time DESC
         `);
-        return res.json({ success: true, reservations: result.recordset });
+        return res.json({ success: true, reservations: result.rows });
     } catch (error) {
         console.error("Could not load reservations:", error);
         return res.status(500).json({ success: false, message: "Could not load reservations" });
@@ -239,109 +200,88 @@ router.put("/:id", requireAdmin, async (req, res) => {
     }
 
     const { customer_id, table_id, booking_date, booking_time, guests } = req.body;
-    let transaction;
     try {
         const pool = await getPool();
-        transaction = new sql.Transaction(pool);
-        await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
-
-        const current = await new sql.Request(transaction)
-            .input("reservationId", sql.Int, reservationId)
-            .query(`
+        const outcome = await withTransaction(async client => {
+            const current = await client.query(`
                 SELECT reservation_id, table_id, booking_status
-                FROM Reservations WITH (UPDLOCK, HOLDLOCK)
-                WHERE reservation_id = @reservationId
-            `);
-        if (!current.recordset.length) {
-            await transaction.rollback();
-            return res.status(404).json({ success: false, message: "Reservation not found" });
-        }
-        if (current.recordset[0].booking_status !== "Confirmed") {
-            await transaction.rollback();
-            return res.status(409).json({ success: false, message: "Only confirmed reservations can be updated" });
-        }
-
-        const tableIds = [...new Set([current.recordset[0].table_id, Number(table_id)])].sort((a, b) => a - b);
-        const lockedTables = new Map();
-        for (const id of tableIds) {
-            const result = await new sql.Request(transaction)
-                .input("tableId", sql.Int, id)
-                .query(`
-                    SELECT table_id, capacity, table_status
-                    FROM RestaurantTables WITH (UPDLOCK, HOLDLOCK)
-                    WHERE table_id = @tableId
-                `);
-            if (result.recordset.length) {
-                lockedTables.set(id, result.recordset[0]);
+                FROM reservations
+                WHERE reservation_id = $1
+                FOR UPDATE
+            `, [reservationId]);
+            if (!current.rowCount) {
+                return { status: 404, message: "Reservation not found" };
             }
-        }
+            if (current.rows[0].booking_status !== "Confirmed") {
+                return { status: 409, message: "Only confirmed reservations can be updated" };
+            }
 
-        const customer = await new sql.Request(transaction)
-            .input("customerId", sql.Int, Number(customer_id))
-            .query("SELECT customer_id FROM Customers WHERE customer_id = @customerId");
-        if (!customer.recordset.length) {
-            await transaction.rollback();
-            return res.status(404).json({ success: false, message: "Customer not found" });
-        }
+            const tableIds = [...new Set([current.rows[0].table_id, Number(table_id)])]
+                .sort((a, b) => a - b);
+            const lockedTables = new Map();
+            for (const id of tableIds) {
+                const result = await client.query(`
+                    SELECT table_id, capacity, table_status
+                    FROM restaurant_tables
+                    WHERE table_id = $1
+                    FOR UPDATE
+                `, [id]);
+                if (result.rowCount) {
+                    lockedTables.set(id, result.rows[0]);
+                }
+            }
 
-        const table = lockedTables.get(Number(table_id));
-        if (!table) {
-            await transaction.rollback();
-            return res.status(404).json({ success: false, message: "Table not found" });
-        }
-        if (table.table_status !== "Available") {
-            await transaction.rollback();
-            return res.status(409).json({ success: false, message: "This table is unavailable" });
-        }
-        if (guests > table.capacity) {
-            await transaction.rollback();
-            return res.status(400).json({ success: false, message: "Guest count exceeds table capacity" });
-        }
+            const customer = await client.query(
+                "SELECT customer_id FROM customers WHERE customer_id = $1",
+                [Number(customer_id)]
+            );
+            if (!customer.rowCount) {
+                return { status: 404, message: "Customer not found" };
+            }
 
-        const conflict = await new sql.Request(transaction)
-            .input("tableId", sql.Int, Number(table_id))
-            .input("reservationId", sql.Int, reservationId)
-            .input("booking_date", sql.Date, booking_date)
-            .input("booking_time", sql.Time, booking_time)
-            .query(`
-                SELECT TOP 1 r.reservation_id
-                FROM Reservations r WITH (UPDLOCK, HOLDLOCK)
-                WHERE r.table_id = @tableId
-                  AND r.reservation_id <> @reservationId
+            const table = lockedTables.get(Number(table_id));
+            if (!table) {
+                return { status: 404, message: "Table not found" };
+            }
+            if (table.table_status !== "Available") {
+                return { status: 409, message: "This table is unavailable" };
+            }
+            if (guests > table.capacity) {
+                return { status: 400, message: "Guest count exceeds table capacity" };
+            }
+
+            const conflict = await client.query(`
+                SELECT r.reservation_id
+                FROM reservations r
+                WHERE r.table_id = $1
+                  AND r.reservation_id <> $2
                   AND r.booking_status = 'Confirmed'
-                  AND r.booking_date >= DATEADD(DAY, -1, @booking_date)
-                  AND r.booking_date <= DATEADD(DAY, 1, @booking_date)
-                  AND ${reservationStart} < DATEADD(HOUR, 1, ${requestedStart})
-                  AND DATEADD(HOUR, 1, ${reservationStart}) > ${requestedStart}
-            `);
-        if (conflict.recordset.length) {
-            await transaction.rollback();
-            return res.status(409).json({ success: false, message: "This table is already booked for that time" });
-        }
+                  AND r.booking_date >= $3::date - 1
+                  AND r.booking_date <= $3::date + 1
+                  AND ${reservationStart} < ($3::date + $4::time) + INTERVAL '1 hour'
+                  AND ${reservationStart} + INTERVAL '1 hour' > ($3::date + $4::time)
+                LIMIT 1
+            `, [Number(table_id), reservationId, booking_date, booking_time]);
+            if (conflict.rowCount) {
+                return { status: 409, message: "This table is already booked for that time" };
+            }
 
-        await new sql.Request(transaction)
-            .input("reservationId", sql.Int, reservationId)
-            .input("customerId", sql.Int, Number(customer_id))
-            .input("tableId", sql.Int, Number(table_id))
-            .input("booking_date", sql.Date, booking_date)
-            .input("booking_time", sql.Time, booking_time)
-            .input("guests", sql.Int, guests)
-            .query(`
-                UPDATE Reservations
-                SET customer_id = @customerId, table_id = @tableId,
-                    booking_date = @booking_date, booking_time = @booking_time, guests = @guests
-                WHERE reservation_id = @reservationId
-            `);
-        await transaction.commit();
+            const updated = await client.query(`
+                UPDATE reservations
+                SET customer_id = $1, table_id = $2, booking_date = $3,
+                    booking_time = $4, guests = $5
+                WHERE reservation_id = $6
+            `, [Number(customer_id), Number(table_id), booking_date, booking_time, guests, reservationId]);
+            if (!updated.rowCount) {
+                return { status: 404, message: "Reservation not found" };
+            }
+            return { updated: true };
+        }, pool);
+        if (outcome.status) {
+            return res.status(outcome.status).json({ success: false, message: outcome.message });
+        }
         return res.json({ success: true, message: "Reservation updated successfully" });
     } catch (error) {
-        if (transaction && transaction._aborted !== true) {
-            try {
-                await transaction.rollback();
-            } catch (rollbackError) {
-                console.error("Could not roll back reservation update:", rollbackError);
-            }
-        }
         console.error("Could not update reservation:", error);
         return res.status(500).json({ success: false, message: "Could not update reservation" });
     }
@@ -354,20 +294,18 @@ router.get("/:id", requireAdmin, async (req, res) => {
     }
     try {
         const pool = await getPool();
-        const result = await pool.request()
-            .input("id", sql.Int, id)
-            .query(`
+        const result = await pool.query(`
                 SELECT r.reservation_id, r.customer_id, r.table_id, c.name AS customer_name,
                     t.table_number, r.booking_date, r.booking_time, r.guests, r.booking_status
-                FROM Reservations r
-                INNER JOIN Customers c ON c.customer_id = r.customer_id
-                INNER JOIN RestaurantTables t ON t.table_id = r.table_id
-                WHERE r.reservation_id = @id
-            `);
-        if (!result.recordset.length) {
+                FROM reservations r
+                INNER JOIN customers c ON c.customer_id = r.customer_id
+                INNER JOIN restaurant_tables t ON t.table_id = r.table_id
+                WHERE r.reservation_id = $1
+            `, [id]);
+        if (!result.rows.length) {
             return res.status(404).json({ success: false, message: "Reservation not found" });
         }
-        return res.json({ success: true, reservation: result.recordset[0] });
+        return res.json({ success: true, reservation: result.rows[0] });
     } catch (error) {
         console.error("Could not load reservation:", error);
         return res.status(500).json({ success: false, message: "Could not load reservation" });
@@ -382,19 +320,16 @@ router.put("/:id/cancel", requireCustomerOrAdmin, async (req, res) => {
 
     try {
         const pool = await getPool();
-        const result = await pool.request()
-            .input("id", sql.Int, id)
-            .input("customerId", sql.Int, req.customerId || 0)
-            .input("isAdmin", sql.Bit, req.customerId ? 0 : 1)
-            .query(`
-                UPDATE Reservations
-                SET booking_status = 'Cancelled'
-                WHERE reservation_id = @id
-                  AND booking_status = 'Confirmed'
-                  AND (@isAdmin = 1 OR customer_id = @customerId)
-            `);
+        const result = await pool.query(`
+            UPDATE reservations
+            SET booking_status = 'Cancelled'
+            WHERE reservation_id = $1
+              AND booking_status = 'Confirmed'
+              AND ($2::boolean OR customer_id = $3)
+            RETURNING reservation_id
+        `, [id, !req.customerId, req.customerId || 0]);
 
-        if (!result.rowsAffected[0]) {
+        if (!result.rowCount) {
             return res.status(404).json({
                 success: false,
                 message: "Confirmed reservation not found for this account"

@@ -1,5 +1,5 @@
 const express = require("express");
-const { getPool, sql } = require("../config/db");
+const { getPool } = require("../config/db");
 const { requireAdmin } = require("../middleware/auth");
 
 const router = express.Router();
@@ -12,12 +12,12 @@ function validId(value) {
 router.get("/", requireAdmin, async (req, res) => {
     try {
         const pool = await getPool();
-        const result = await pool.request().query(`
+        const result = await pool.query(`
             SELECT table_id, table_number, capacity, table_status
-            FROM RestaurantTables
+            FROM restaurant_tables
             ORDER BY table_number
         `);
-        return res.json({ success: true, tables: result.recordset });
+        return res.json({ success: true, tables: result.rows });
     } catch (error) {
         console.error("Could not load tables:", error);
         return res.status(500).json({ success: false, message: "Could not load tables" });
@@ -27,13 +27,13 @@ router.get("/", requireAdmin, async (req, res) => {
 router.get("/available", async (req, res) => {
     try {
         const pool = await getPool();
-        const result = await pool.request().query(`
+        const result = await pool.query(`
             SELECT table_id, table_number, capacity, table_status
-            FROM RestaurantTables
+            FROM restaurant_tables
             WHERE table_status = 'Available'
             ORDER BY table_number
         `);
-        return res.json({ success: true, tables: result.recordset });
+        return res.json({ success: true, tables: result.rows });
     } catch (error) {
         console.error("Could not load available tables:", error);
         return res.status(500).json({ success: false, message: "Could not load available tables" });
@@ -43,13 +43,13 @@ router.get("/available", async (req, res) => {
 router.get("/unavailable", requireAdmin, async (req, res) => {
     try {
         const pool = await getPool();
-        const result = await pool.request().query(`
+        const result = await pool.query(`
             SELECT table_id, table_number, capacity, table_status
-            FROM RestaurantTables
+            FROM restaurant_tables
             WHERE table_status = 'Unavailable'
             ORDER BY table_number
         `);
-        return res.json({ success: true, tables: result.recordset });
+        return res.json({ success: true, tables: result.rows });
     } catch (error) {
         console.error("Could not load unavailable tables:", error);
         return res.status(500).json({ success: false, message: "Could not load unavailable tables" });
@@ -68,14 +68,12 @@ router.put("/:id/status", requireAdmin, async (req, res) => {
 
     try {
         const pool = await getPool();
-        const result = await pool.request()
-            .input("id", sql.Int, id)
-            .input("status", sql.VarChar(20), table_status)
-            .query(`
-                UPDATE RestaurantTables SET table_status = @status
-                WHERE table_id = @id
-            `);
-        if (!result.rowsAffected[0]) {
+        const result = await pool.query(`
+            UPDATE restaurant_tables
+            SET table_status = $1
+            WHERE table_id = $2
+        `, [table_status, id]);
+        if (!result.rowCount) {
             return res.status(404).json({ success: false, message: "Table not found" });
         }
         return res.json({ success: true, message: "Table status updated successfully" });
@@ -98,18 +96,15 @@ router.post("/", requireAdmin, async (req, res) => {
 
     try {
         const pool = await getPool();
-        const result = await pool.request()
-            .input("number", sql.Int, table_number)
-            .input("capacity", sql.Int, capacity)
-            .query(`
-                INSERT INTO RestaurantTables (table_number, capacity, table_status)
-                OUTPUT INSERTED.table_id
-                VALUES (@number, @capacity, 'Available')
-            `);
+        const result = await pool.query(`
+            INSERT INTO restaurant_tables (table_number, capacity, table_status)
+            VALUES ($1, $2, 'Available')
+            RETURNING table_id
+        `, [table_number, capacity]);
         return res.status(201).json({
             success: true,
             message: "Restaurant table added successfully",
-            table_id: result.recordset[0].table_id
+            table_id: result.rows[0].table_id
         });
     } catch (error) {
         console.error("Could not add table:", error);

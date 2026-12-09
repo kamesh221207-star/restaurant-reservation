@@ -71,8 +71,7 @@ app.get("/api/health", (req, res) => {
 app.get("/api/db-test", async (req, res) => {
     try {
         const pool = await getPool();
-
-        await pool.request().query("SELECT 1");
+        await pool.query("SELECT 1");
 
         res.json({
             success: true,
@@ -108,10 +107,12 @@ app.use((error, req, res, next) => {
     return res.status(status).json({ success: false, message });
 });
 
-const PORT = Number(process.env.PORT) || 5000;
-
-const server = app.listen(PORT, () => {
-    console.log(`Server running on http://localhost:${PORT}`);
-});
+let server = null;
+if (require.main === module) {
+    const PORT = Number(process.env.PORT) || 5000;
+    server = app.listen(PORT, () => {
+        console.log(`Server running on http://localhost:${PORT}`);
+    });
+}
 
 module.exports = { app, server };

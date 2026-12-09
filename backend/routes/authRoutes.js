@@ -1,7 +1,7 @@
 const express = require("express");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
-const { getPool, sql } = require("../config/db");
+const { getPool } = require("../config/db");
 const { requireCustomer } = require("../middleware/auth");
 
 const router = express.Router();
@@ -39,37 +39,24 @@ router.post("/register", async (req, res) => {
         });
     }
 
-    let transaction;
     try {
         const pool = await getPool();
-        transaction = new sql.Transaction(pool);
-        await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
-        const existing = await new sql.Request(transaction)
-            .input("email", sql.VarChar(100), email.trim())
-            .query("SELECT customer_id FROM Customers WHERE LOWER(email) = LOWER(@email)");
+        const passwordHash = await bcrypt.hash(password, 12);
+        const result = await pool.query(`
+            INSERT INTO customers (name, email, phone, password_hash)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (lower(email)) DO NOTHING
+            RETURNING customer_id, name, email
+        `, [name.trim(), email.trim(), phone.trim(), passwordHash]);
 
-        if (existing.recordset.length) {
-            await transaction.rollback();
+        const customerRecord = result.rows[0];
+        if (!customerRecord) {
             return res.status(409).json({
                 success: false,
                 message: "An account with this email already exists"
             });
         }
 
-        const customer = await new sql.Request(transaction)
-            .input("name", sql.VarChar(100), name.trim())
-            .input("email", sql.VarChar(100), email.trim())
-            .input("phone", sql.VarChar(15), phone.trim())
-            .input("passwordHash", sql.VarChar(255), await bcrypt.hash(password, 12))
-            .query(`
-                INSERT INTO Customers (name, email, phone, password_hash)
-                OUTPUT INSERTED.customer_id, INSERTED.name, INSERTED.email
-                VALUES (@name, @email, @phone, @passwordHash)
-            `);
-
-        const customerRecord = customer.recordset[0];
-
-        await transaction.commit();
         return res.status(201).json({
             success: true,
             message: "Your account has been created",
@@ -77,14 +64,6 @@ router.post("/register", async (req, res) => {
             customer: customerRecord
         });
     } catch (error) {
-        if (transaction && transaction._aborted !== true) {
-            try {
-                await transaction.rollback();
-            } catch (rollbackError) {
-                console.error("Could not roll back customer registration:", rollbackError);
-            }
-        }
-
         console.error("Customer registration failed:", error);
         return res.status(error.statusCode || 500).json({
             success: false,
@@ -113,15 +92,13 @@ router.post("/login", async (req, res) => {
 
     try {
         const pool = await getPool();
-        const result = await pool.request()
-            .input("email", sql.VarChar(100), email.trim())
-            .query(`
-                SELECT customer_id, name, email, password_hash
-                FROM Customers
-                WHERE LOWER(email) = LOWER(@email)
-            `);
+        const result = await pool.query(`
+            SELECT customer_id, name, email, password_hash
+            FROM customers
+            WHERE LOWER(email) = LOWER($1)
+        `, [email.trim()]);
 
-        const account = result.recordset[0];
+        const account = result.rows[0];
         if (!account || !account.password_hash ||
             !await bcrypt.compare(password, account.password_hash)) {
             return res.status(401).json({
@@ -152,18 +129,16 @@ router.post("/login", async (req, res) => {
 router.get("/me", requireCustomer, async (req, res) => {
     try {
         const pool = await getPool();
-        const result = await pool.request()
-            .input("customerId", sql.Int, req.customerId)
-            .query(`
-                SELECT customer_id, name, email, phone
-                FROM Customers
-                WHERE customer_id = @customerId
-            `);
+        const result = await pool.query(`
+            SELECT customer_id, name, email, phone
+            FROM customers
+            WHERE customer_id = $1
+        `, [req.customerId]);
 
-        if (!result.recordset.length) {
+        if (!result.rows.length) {
             return res.status(404).json({ success: false, message: "Customer not found" });
         }
-        return res.json({ success: true, customer: result.recordset[0] });
+        return res.json({ success: true, customer: result.rows[0] });
     } catch (error) {
         console.error("Could not load signed-in customer:", error);
         return res.status(500).json({ success: false, message: "Could not load your account" });
