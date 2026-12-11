@@ -17,12 +17,15 @@ function getPool() {
         const parsedSSL = connectionConfig.ssl && typeof connectionConfig.ssl === "object"
             ? connectionConfig.ssl
             : {};
-        pool = new Pool({
-            ...connectionConfig,
-            ssl: {
+        const ssl = connectionConfig.ssl === false
+            ? false
+            : {
                 ...parsedSSL,
                 rejectUnauthorized: process.env.PGSSL_REJECT_UNAUTHORIZED !== "false"
-            },
+            };
+        pool = new Pool({
+            ...connectionConfig,
+            ssl,
             max: 10,
             connectionTimeoutMillis: 10000,
             idleTimeoutMillis: 30000

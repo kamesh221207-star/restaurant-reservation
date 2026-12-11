@@ -3,6 +3,7 @@ const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const { getPool, sendDatabaseNotConfigured } = require("../config/db");
 const { requireCustomer } = require("../middleware/auth");
+const { authLoginLimiter, authRegisterLimiter } = require("../middleware/rateLimiters");
 
 const router = express.Router();
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -18,7 +19,7 @@ function createToken(customerId) {
     return jwt.sign({ customerId }, secret, { expiresIn: "12h" });
 }
 
-router.post("/register", async (req, res) => {
+router.post("/register", authRegisterLimiter, async (req, res) => {
     const { name, email, phone, password } = req.body;
 
     if (typeof name !== "string" || !name.trim() || name.trim().length > 100 ||
@@ -73,7 +74,7 @@ router.post("/register", async (req, res) => {
     }
 });
 
-router.post("/login", async (req, res) => {
+router.post("/login", authLoginLimiter, async (req, res) => {
     const { email, password } = req.body;
     if (typeof email !== "string" || !emailPattern.test(email) ||
         typeof password !== "string" || !password ||
@@ -94,9 +95,11 @@ router.post("/login", async (req, res) => {
     try {
         const pool = await getPool();
         const result = await pool.query(`
-            SELECT customer_id, name, email, password_hash
-            FROM customers
-            WHERE LOWER(email) = LOWER($1)
+            SELECT c.customer_id, c.name, c.email,
+                COALESCE(NULLIF(c.password_hash, ''), ca.password_hash) AS password_hash
+            FROM customers c
+            LEFT JOIN customer_accounts ca ON ca.customer_id = c.customer_id
+            WHERE LOWER(c.email) = LOWER($1)
         `, [email.trim()]);
 
         const account = result.rows[0];

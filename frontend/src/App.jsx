@@ -9,6 +9,26 @@ const localDate = date => [
 ].join("-");
 const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
 
+async function requestApi(path, options, headers, fallbackMessage) {
+  let response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  } catch (error) {
+    if (error instanceof TypeError) {
+      throw new Error("The reservation service could not be reached. Check your connection and try again.");
+    }
+    throw error;
+  }
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(data.message || fallbackMessage);
+    error.status = response.status;
+    throw error;
+  }
+  return data;
+}
+
 function readStoredCustomer() {
   try {
     return JSON.parse(sessionStorage.getItem("saffron-customer") || "null");
@@ -54,26 +74,24 @@ function App() {
   const [adminInput, setAdminInput] = useState("");
   const [dashboard, setDashboard] = useState(null);
   const [adminTables, setAdminTables] = useState([]);
+  const [adminCustomers, setAdminCustomers] = useState([]);
   const [adminReservations, setAdminReservations] = useState([]);
+  const [adminMessages, setAdminMessages] = useState([]);
+  const [adminSearch, setAdminSearch] = useState("");
+  const [editingCustomer, setEditingCustomer] = useState(null);
   const [contact, setContact] = useState({ name: "", email: "", message: "" });
 
   const api = useCallback(async (path, options = {}) => {
     const headers = { ...options.headers };
     if (token) headers.Authorization = `Bearer ${token}`;
     if (options.body) headers["Content-Type"] = "application/json";
-    const response = await fetch(`${API_BASE}${path}`, { ...options, headers });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.message || "Something went wrong. Please try again.");
-    return data;
+    return requestApi(path, options, headers, "Something went wrong. Please try again.");
   }, [token]);
 
   const adminApi = useCallback(async (key, path, options = {}) => {
     const headers = { ...options.headers, "x-admin-key": key };
     if (options.body) headers["Content-Type"] = "application/json";
-    const response = await fetch(`${API_BASE}${path}`, { ...options, headers });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.message || "Could not load admin information.");
-    return data;
+    return requestApi(path, options, headers, "Could not load admin information.");
   }, []);
 
   const loadReservations = useCallback(async () => {
@@ -86,9 +104,41 @@ function App() {
   }, [api, customer, token]);
 
   useEffect(() => {
-    if (!customer || !token) return;
-    loadReservations().catch(error => setNotice({ type: "error", text: error.message }));
-  }, [customer, token, loadReservations]);
+    if (!token) {
+      setReservations([]);
+      return;
+    }
+
+    let cancelled = false;
+    async function restoreSession() {
+      try {
+        const session = await api("/auth/me");
+        if (cancelled) return;
+        setCustomer(session.customer);
+        sessionStorage.setItem("saffron-customer", JSON.stringify(session.customer));
+
+        const result = await api(`/reservations/customer/${session.customer.customer_id}`);
+        if (!cancelled) setReservations(result.reservations);
+      } catch (error) {
+        if (cancelled) return;
+        if (error.status === 401) {
+          sessionStorage.removeItem("saffron-token");
+          sessionStorage.removeItem("saffron-customer");
+          setToken("");
+          setCustomer(null);
+          setReservations([]);
+          setNotice({ type: "error", text: "Your sign-in has expired. Please sign in again." });
+          return;
+        }
+        setNotice({ type: "error", text: error.message });
+      }
+    }
+
+    restoreSession();
+    return () => {
+      cancelled = true;
+    };
+  }, [api, token]);
 
   function setField(setter, field, value) {
     setter(current => ({ ...current, [field]: value }));
@@ -215,15 +265,19 @@ function App() {
     setBusy(true);
     setNotice(null);
     try {
-      const [stats, tables, reservationResult] = await Promise.all([
+      const [stats, tables, customerResult, reservationResult, messageResult] = await Promise.all([
         adminApi(key, "/admin/dashboard"),
         adminApi(key, "/tables"),
-        adminApi(key, "/reservations")
+        adminApi(key, "/customers"),
+        adminApi(key, "/reservations"),
+        adminApi(key, "/admin/messages")
       ]);
       setAdminKey(key);
       setDashboard(stats.dashboard);
       setAdminTables(tables.tables);
+      setAdminCustomers(customerResult.customers);
       setAdminReservations(reservationResult.reservations);
+      setAdminMessages(messageResult.messages);
       setNotice({ type: "success", text: "Admin information loaded from the restaurant database." });
     } catch (error) {
       setNotice({ type: "error", text: error.message });
@@ -268,6 +322,47 @@ function App() {
     }
   }
 
+  async function updateCustomer(event) {
+    event.preventDefault();
+    const formData = new FormData(event.currentTarget);
+    setBusy(true);
+    try {
+      const result = await adminApi(adminKey, `/customers/${editingCustomer.customer_id}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          name: formData.get("name"),
+          email: formData.get("email"),
+          phone: formData.get("phone")
+        })
+      });
+      setEditingCustomer(null);
+      await loadAdmin(adminKey);
+      setNotice({ type: "success", text: result.message });
+    } catch (error) {
+      setNotice({ type: "error", text: error.message });
+      setBusy(false);
+    }
+  }
+
+  async function deleteCustomer(customer) {
+    const confirmed = window.confirm(
+      `Delete ${customer.name}'s customer record? Customers with reservation history cannot be deleted.`
+    );
+    if (!confirmed) return;
+
+    setBusy(true);
+    try {
+      const result = await adminApi(adminKey, `/customers/${customer.customer_id}`, {
+        method: "DELETE"
+      });
+      await loadAdmin(adminKey);
+      setNotice({ type: "success", text: result.message });
+    } catch (error) {
+      setNotice({ type: "error", text: error.message });
+      setBusy(false);
+    }
+  }
+
   async function cancelAdminReservation(id) {
     setBusy(true);
     try {
@@ -296,6 +391,32 @@ function App() {
       setBusy(false);
     }
   }
+
+  function lockAdmin() {
+    setAdminKey("");
+    setAdminInput("");
+    setDashboard(null);
+    setAdminTables([]);
+    setAdminCustomers([]);
+    setAdminReservations([]);
+    setAdminMessages([]);
+    setAdminSearch("");
+    setEditingCustomer(null);
+  }
+
+  const searchTerm = adminSearch.trim().toLowerCase();
+  const visibleTables = adminTables.filter(table =>
+    `${table.table_number} ${table.capacity} ${table.table_status}`.toLowerCase().includes(searchTerm)
+  );
+  const visibleCustomers = adminCustomers.filter(item =>
+    `${item.name} ${item.email} ${item.phone}`.toLowerCase().includes(searchTerm)
+  );
+  const visibleReservations = adminReservations.filter(item =>
+    `${item.customer_name} ${item.customer_email} ${item.table_number} ${item.booking_status} ${item.booking_date}`.toLowerCase().includes(searchTerm)
+  );
+  const visibleMessages = adminMessages.filter(item =>
+    `${item.name} ${item.email} ${item.message}`.toLowerCase().includes(searchTerm)
+  );
 
   return (
     <div className="site-shell">
@@ -340,7 +461,7 @@ function App() {
 
         <section className="intro-section section-wrap" id="story">
           <div className="intro-image image-frame">
-            <img src="https://images.unsplash.com/photo-1414235077428-338989a2e8c0?auto=format&fit=crop&w=1100&q=85" alt="Warmly lit restaurant dining room set for dinner" />
+            <img src="/images/restaurant-story.jpg" alt="Warmly lit restaurant dining room set for dinner" />
             <div className="image-caption">A seat saved just for you <span>✳</span></div>
           </div>
           <div className="intro-copy">
@@ -361,12 +482,12 @@ function App() {
             </div>
             <div className="dish-grid">
               {[
-                { name: "Burrata & garden tomatoes", tag: "TO BEGIN", desc: "Stone fruit, basil oil, grilled sourdough", price: "$16", image: "photo-1485963631004-f2f00b1d6606" },
-                { name: "Wild mushroom risotto", tag: "A HOUSE FAVORITE", desc: "Porcini, aged parmesan, fresh thyme", price: "$28", image: "photo-1476124369491-e7addf5db371" },
-                { name: "Slow-roasted market fish", tag: "FROM THE SEA", desc: "Crispy potatoes, lemon, garden herbs", price: "$32", image: "photo-1519708227418-c8fd9a32b7a2" }
+                { name: "Burrata & garden tomatoes", tag: "TO BEGIN", desc: "Stone fruit, basil oil, grilled sourdough", price: "$16", image: "/images/dish-burrata.jpg" },
+                { name: "Wild mushroom risotto", tag: "A HOUSE FAVORITE", desc: "Porcini, aged parmesan, fresh thyme", price: "$28", image: "/images/dish-risotto.jpg" },
+                { name: "Slow-roasted market fish", tag: "FROM THE SEA", desc: "Crispy potatoes, lemon, garden herbs", price: "$32", image: "/images/dish-market-fish.jpg" }
               ].map(dish => (
                 <article className="dish-card" key={dish.name}>
-                  <div className="dish-photo"><img src={`https://images.unsplash.com/${dish.image}?auto=format&fit=crop&w=750&q=80`} alt={dish.name} /></div>
+                  <div className="dish-photo"><img src={dish.image} alt={dish.name} /></div>
                   <div className="dish-info"><p className="dish-tag">{dish.tag}</p><div className="dish-title"><h3>{dish.name}</h3><span>{dish.price}</span></div><p>{dish.desc}</p></div>
                 </article>
               ))}
@@ -476,7 +597,7 @@ function App() {
 
         <section className="visit-section" id="contact">
           <div className="visit-photo">
-            <img src="https://images.unsplash.com/photo-1517248135467-4c7edcad34c4?auto=format&fit=crop&w=1300&q=85" alt="Restaurant dining room with welcoming tables" />
+            <img src="/images/restaurant-interior.jpg" alt="Restaurant dining room with welcoming tables" />
             <div className="visit-photo-note">THE NEIGHBORHOOD TABLE <span>✳</span></div>
           </div>
           <div className="visit-content">
@@ -522,20 +643,59 @@ function App() {
                     ["Unavailable tables", dashboard.unavailableTables]
                   ].map(([label, value]) => <div className="stat-card" key={label}><span>{label}</span><b>{value}</b></div>)}
                 </div>
+                <div className="admin-search">
+                  <label htmlFor="admin-record-search">Search dashboard records</label>
+                  <input
+                    id="admin-record-search"
+                    type="search"
+                    value={adminSearch}
+                    onChange={event => setAdminSearch(event.target.value)}
+                    placeholder="Name, email, table, status, or message"
+                  />
+                </div>
                 <div className="admin-columns">
-                  <div className="admin-panel"><div className="panel-title"><h3>Table management</h3><span>{adminTables.length} tables</span></div>
+                  <div className="admin-panel"><div className="panel-title"><h3>Table management</h3><span>{visibleTables.length} of {adminTables.length}</span></div>
                     <form className="add-table-form" onSubmit={addTable}>
                       <label>Number<input name="table_number" type="number" min="1" required /></label>
                       <label>Seats<input name="capacity" type="number" min="1" required /></label>
                       <button className="button button-small" disabled={busy}>Add table</button>
                     </form>
-                    <div className="admin-table-list">{adminTables.map(table => <div className="admin-table-row" key={table.table_id}><span><b>Table {table.table_number}</b><small>{table.capacity} seats</small></span><button className={`status-pill status-${table.table_status.toLowerCase()}`} disabled={busy} onClick={() => updateTableStatus(table)}>{table.table_status} · change</button></div>)}</div>
+                    <div className="admin-table-list">{visibleTables.map(table => <div className="admin-table-row" key={table.table_id}><span><b>Table {table.table_number}</b><small>{table.capacity} seats</small></span><button className={`status-pill status-${table.table_status.toLowerCase()}`} disabled={busy} onClick={() => updateTableStatus(table)}>{table.table_status} · change</button></div>)}{visibleTables.length === 0 && <p className="admin-empty">No matching tables.</p>}</div>
                   </div>
-                  <div className="admin-panel"><div className="panel-title"><h3>Reservation records</h3><span>{adminReservations.length} total</span></div>
-                    <div className="admin-reservation-list">{adminReservations.map(item => <div className="admin-reservation-row" key={item.reservation_id}><span><b>{item.customer_name}</b><small>{displayDate(item.booking_date)} · {displayTime(item.booking_time)} · Table {item.table_number}</small></span><span className={`status-pill status-${String(item.booking_status).toLowerCase()}`}>{item.booking_status}</span>{item.booking_status === "Confirmed" && <button className="cancel-link" disabled={busy} onClick={() => cancelAdminReservation(item.reservation_id)}>Cancel</button>}</div>)}</div>
+                  <div className="admin-panel"><div className="panel-title"><h3>Customers</h3><span>{visibleCustomers.length} of {adminCustomers.length}</span></div>
+                    <div className="admin-customer-list">{visibleCustomers.map(item => <div className="admin-customer-row" key={item.customer_id}>
+                      {editingCustomer?.customer_id === item.customer_id ? (
+                        <form className="admin-customer-edit" onSubmit={updateCustomer}>
+                          <label>Name<input name="name" required maxLength="100" defaultValue={item.name} /></label>
+                          <label>Email<input name="email" type="email" required maxLength="100" defaultValue={item.email} /></label>
+                          <label>Phone<input name="phone" type="tel" required maxLength="15" defaultValue={item.phone} /></label>
+                          <div className="admin-customer-edit-actions">
+                            <button className="button button-small" disabled={busy}>Save customer</button>
+                            <button className="text-link" type="button" disabled={busy} onClick={() => setEditingCustomer(null)}>Cancel</button>
+                          </div>
+                        </form>
+                      ) : (
+                        <>
+                          <div className="admin-customer-details"><b>{item.name}</b><span>{item.email}</span><small>{item.phone}</small></div>
+                          <div className="admin-customer-actions">
+                            <button type="button" disabled={busy} onClick={() => setEditingCustomer(item)}>Edit</button>
+                            <button className="admin-customer-delete" type="button" disabled={busy} onClick={() => deleteCustomer(item)}>Delete</button>
+                          </div>
+                        </>
+                      )}
+                    </div>)}{visibleCustomers.length === 0 && <p className="admin-empty">No matching customers.</p>}</div>
+                  </div>
+                  <div className="admin-panel"><div className="panel-title"><h3>Reservation records</h3><span>{visibleReservations.length} of {adminReservations.length}</span></div>
+                    <div className="admin-reservation-list">{visibleReservations.map(item => <div className="admin-reservation-row" key={item.reservation_id}><span><b>{item.customer_name}</b><small>{displayDate(item.booking_date)} · {displayTime(item.booking_time)} · Table {item.table_number}</small></span><span className={`status-pill status-${String(item.booking_status).toLowerCase()}`}>{item.booking_status}</span>{item.booking_status === "Confirmed" && <button className="cancel-link" disabled={busy} onClick={() => cancelAdminReservation(item.reservation_id)}>Cancel</button>}</div>)}{visibleReservations.length === 0 && <p className="admin-empty">No matching reservations.</p>}</div>
+                  </div>
+                  <div className="admin-panel"><div className="panel-title"><h3>Contact messages</h3><span>{visibleMessages.length} of {adminMessages.length}</span></div>
+                    <div className="admin-message-list">{visibleMessages.map(item => <article className="admin-message-row" key={item.message_id}><div><b>{item.name}</b><a href={`mailto:${item.email}`}>{item.email}</a></div><time>{new Date(item.submitted_at).toLocaleString()}</time><p>{item.message}</p></article>)}{visibleMessages.length === 0 && <p className="admin-empty">No matching messages.</p>}</div>
                   </div>
                 </div>
-                <button className="text-link" onClick={() => loadAdmin(adminKey)}>Refresh dashboard <span>↻</span></button>
+                <div className="dashboard-actions">
+                  <button className="text-link" onClick={() => loadAdmin(adminKey)}>Refresh dashboard <span>↻</span></button>
+                  <button className="text-link" disabled={busy} onClick={lockAdmin}>Lock dashboard <span>×</span></button>
+                </div>
               </div>
             )}
           </div>

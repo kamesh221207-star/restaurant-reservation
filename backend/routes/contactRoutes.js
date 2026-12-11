@@ -1,10 +1,11 @@
 const express = require("express");
 const { getPool, sendDatabaseNotConfigured } = require("../config/db");
+const { contactLimiter } = require("../middleware/rateLimiters");
 
 const router = express.Router();
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-router.post("/", async (req, res) => {
+router.post("/", contactLimiter, async (req, res) => {
     const { name, email, message } = req.body;
     if (typeof name !== "string" || !name.trim() || name.trim().length > 100 ||
         typeof email !== "string" || !emailPattern.test(email) || email.length > 100 ||

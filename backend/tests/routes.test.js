@@ -108,6 +108,12 @@ test("PostgreSQL-backed API routes preserve HTTP behavior", { concurrency: false
 
             fakePool.script([step(/SELECT 1/)]);
             await expectRequest("/api/db-test", undefined, 200);
+
+            const databaseError = Object.assign(new Error("simulated database failure"), {
+                code: "ECONNREFUSED"
+            });
+            fakePool.script([step(/SELECT 1/, { error: databaseError })]);
+            await expectRequest("/api/db-test", undefined, 500, "Database connection failed");
         });
 
         await t.test("transaction helper rolls back on failure", async () => {
@@ -194,7 +200,7 @@ test("PostgreSQL-backed API routes preserve HTTP behavior", { concurrency: false
             }, 409, "An account with this email already exists");
 
             const passwordHash = await bcrypt.hash("correct-password", 4);
-            fakePool.script([step(/FROM customers\s+WHERE LOWER\(email\)/, {
+            fakePool.script([step(/COALESCE\(NULLIF\(c\.password_hash, ''\), ca\.password_hash\)[\s\S]+LEFT JOIN customer_accounts ca[\s\S]+WHERE LOWER\(c\.email\)/, {
                 rows: [{
                     customer_id: 7,
                     name: "Guest",
@@ -208,7 +214,7 @@ test("PostgreSQL-backed API routes preserve HTTP behavior", { concurrency: false
             }, 200, "Signed in successfully");
             assert.ok(loggedIn.body.token);
 
-            fakePool.script([step(/FROM customers\s+WHERE LOWER\(email\)/, {
+            fakePool.script([step(/COALESCE\(NULLIF\(c\.password_hash, ''\), ca\.password_hash\)[\s\S]+LEFT JOIN customer_accounts ca[\s\S]+WHERE LOWER\(c\.email\)/, {
                 rows: [{
                     customer_id: 7,
                     name: "Guest",
@@ -228,6 +234,42 @@ test("PostgreSQL-backed API routes preserve HTTP behavior", { concurrency: false
                 headers: customerHeaders
             }, 200);
             assert.equal(me.body.success, true);
+        });
+
+        await t.test("public authentication and contact routes enforce per-IP limits", async () => {
+            const loginIp = "198.51.100.17";
+            for (let attempt = 0; attempt < 10; attempt += 1) {
+                const response = await request("/api/auth/login", {
+                    method: "POST",
+                    headers: { "x-forwarded-for": loginIp },
+                    body: {}
+                });
+                assert.equal(response.status, 400);
+            }
+            const blockedLogin = await request("/api/auth/login", {
+                method: "POST",
+                headers: { "x-forwarded-for": loginIp },
+                body: {}
+            });
+            assert.equal(blockedLogin.status, 429);
+            assert.equal(blockedLogin.body.message, "Too many requests. Please try again later.");
+
+            const contactIp = "198.51.100.18";
+            for (let attempt = 0; attempt < 5; attempt += 1) {
+                const response = await request("/api/contact", {
+                    method: "POST",
+                    headers: { "x-forwarded-for": contactIp },
+                    body: {}
+                });
+                assert.equal(response.status, 400);
+            }
+            const blockedContact = await request("/api/contact", {
+                method: "POST",
+                headers: { "x-forwarded-for": contactIp },
+                body: {}
+            });
+            assert.equal(blockedContact.status, 429);
+            fakePool.assertDone();
         });
 
         await t.test("table listing and management", async () => {
@@ -292,6 +334,21 @@ test("PostgreSQL-backed API routes preserve HTTP behavior", { concurrency: false
                 body: reservation
             }, 201, "Table reserved successfully");
             assert.equal(created.body.reservation_id, 21);
+
+            fakePool.script([
+                step(/BEGIN/),
+                step(/FROM customers WHERE customer_id = \$1/, { rows: [{ customer_id: 7 }] }),
+                step(/FROM restaurant_tables\s+WHERE table_id = \$1\s+FOR UPDATE/, {
+                    rows: [{ table_id: 3, table_number: 3, capacity: 4, table_status: "Available" }]
+                }),
+                step(/FROM reservations r/, { rows: [{ reservation_id: 21 }] }),
+                step(/COMMIT/)
+            ]);
+            await expectRequest("/api/reservations", {
+                method: "POST",
+                headers: customerHeaders,
+                body: reservation
+            }, 409, "This table is already booked for that time");
         });
 
         await t.test("reservation listing, editing, and cancellation", async () => {
@@ -341,6 +398,9 @@ test("PostgreSQL-backed API routes preserve HTTP behavior", { concurrency: false
         });
 
         await t.test("admin data and contact messages", async () => {
+            fakePool.script([]);
+            await expectRequest("/api/admin/dashboard", undefined, 401, "Admin access required");
+
             fakePool.script([step(/SELECT COUNT\(\*\)::integer FROM customers/)]);
             const dashboard = await expectRequest("/api/admin/dashboard", {
                 headers: adminHeaders

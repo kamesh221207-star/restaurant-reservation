@@ -1,6 +1,7 @@
 const express = require("express");
 const { getPool, sendDatabaseNotConfigured, withTransaction } = require("../config/db");
 const { requireAdmin, requireCustomer, requireCustomerOrAdmin } = require("../middleware/auth");
+const { reservationCreateLimiter } = require("../middleware/rateLimiters");
 const { isPositiveInteger, parseBookingDateTime, validateBooking } = require("../utils/bookingValidation");
 
 const router = express.Router();
@@ -64,7 +65,7 @@ router.get("/availability", async (req, res) => {
     }
 });
 
-router.post("/", requireCustomer, async (req, res) => {
+router.post("/", reservationCreateLimiter, requireCustomer, async (req, res) => {
     const input = req.body;
     const validationError = validateBooking(input);
     if (validationError) {

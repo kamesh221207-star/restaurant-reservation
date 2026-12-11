@@ -1,6 +1,7 @@
 const express = require("express");
 const { getPool, sendDatabaseNotConfigured, withTransaction } = require("../config/db");
 const { requireAdmin, requireCustomerOrAdmin } = require("../middleware/auth");
+const { customerCreateLimiter } = require("../middleware/rateLimiters");
 
 const router = express.Router();
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -16,7 +17,7 @@ function validId(value) {
     return Number.isSafeInteger(id) && id > 0 && id <= 2147483647 ? id : null;
 }
 
-router.post("/", async (req, res) => {
+router.post("/", customerCreateLimiter, async (req, res) => {
     const { name, email, phone } = req.body;
     if (!validCustomerDetails({ name, email, phone })) {
         return res.status(400).json({
@@ -112,6 +113,12 @@ router.put("/:id", requireAdmin, async (req, res) => {
         return res.json({ success: true, message: "Customer updated successfully" });
     } catch (error) {
         if (sendDatabaseNotConfigured(res, error)) return;
+        if (error.code === "23505") {
+            return res.status(409).json({
+                success: false,
+                message: "A customer with this email already exists"
+            });
+        }
         console.error("Could not update customer:", error);
         return res.status(500).json({ success: false, message: "Could not update customer" });
     }
@@ -146,13 +153,13 @@ router.delete("/:id", requireAdmin, async (req, res) => {
         return res.json({ success: true, message: "Customer deleted successfully" });
     } catch (error) {
         if (sendDatabaseNotConfigured(res, error)) return;
-        console.error("Could not delete customer:", error);
         if (error.code === "23503") {
             return res.status(409).json({
                 success: false,
                 message: "This customer has reservation records and cannot be deleted"
             });
         }
+        console.error("Could not delete customer:", error);
         return res.status(500).json({ success: false, message: "Could not delete customer" });
     }
 });
